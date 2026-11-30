@@ -1,177 +1,40 @@
-#!/bin/bash
-# ================================================================
-# diy-part.sh (for no WIFI) —— 默认值定制（.config 加载之后、defconfig 之前运行）
-# build-ponwrt.yml 步骤 8 cd 进来调用
-#
-# 功能清单：
-#   [7.7]  USB 自动挂载到 /opt（mount-opt + hotplug + uci-defaults）
-#   [7.9]  /etc/sysctl.conf 内核调优（AN7583 / 512MB / 无Zram）
-#   [10]   默认 LAN IP=192.168.2.1、hostname=PonWrt、时区 Asia/Shanghai
-#   [10.5] uci-defaults 强制中国时区（保配置升级也生效）
-#   原有:  zoneinfo-asia / 固件版本后缀 / 自定义包开关
-#
-# ================================================================
+#!/usr/bin/env bash
 set -euo pipefail
 
-# ---- 可调参数（均有默认值，可用环境变量覆盖，不必改代码）----
-LAN_IP="${LAN_IP:-192.168.2.1}"                     # [10] 默认 LAN IP
-LAN_HOSTNAME="${LAN_HOSTNAME:-ZtbWrt}"              # [10] 默认主机名
-ENABLE_USB_OPT_MOUNT="${ENABLE_USB_OPT_MOUNT:-1}"   # [7.7] USB 自动挂载 /opt 开关
-ENABLE_SYSCTL_TUNING="${ENABLE_SYSCTL_TUNING:-1}"   # [7.9] sysctl 调优开关
+LAN_IP="${LAN_IP:-192.168.10.1}"
+LAN_HOSTNAME="${LAN_HOSTNAME:-PonWrt}"
+FW_AUTHOR="${FW_AUTHOR:-ztb}"
+FW_BUILD_TIME="${FW_BUILD_TIME:-$(TZ="${TZ:-Asia/Shanghai}" date '+%Y-%m-%d %H:%M')}"
+FW_DESC_SUFFIX="${FW_DESC_SUFFIX:-· ${FW_AUTHOR} · ${FW_BUILD_TIME}}"
 
-echo "=========================================="
-echo "默认值定制 (diy-part2NoWiFi.sh)"
-echo "  LAN_IP       = ${LAN_IP}"
-echo "  LAN_HOSTNAME = ${LAN_HOSTNAME}"
-echo "  USB /opt     = ${ENABLE_USB_OPT_MOUNT}"
-echo "  sysctl 调优  = ${ENABLE_SYSCTL_TUNING}"
-echo "=========================================="
-
-# ================================================================
-# [7.7] USB 自动挂载到 /opt（移植自 build-mf-NoOC 步骤 7.7）
-# 依赖的 kmod（usb-storage/uas/fs-ext4/vfat/exfat/block-mount 等）
-# 由机型 diffconfig 第 16 段 + 下方自定义包开关兜底提供。
-# ================================================================
-if [ "${ENABLE_USB_OPT_MOUNT}" = "1" ]; then
-  mkdir -p files/usr/bin files/etc/hotplug.d/block files/etc/uci-defaults
-
-  # ---- 1) 挂载/卸载辅助脚本 ----
-  cat > files/usr/bin/mount-opt <<'EOF'
-#!/bin/sh
-# 将第一个未挂载的 USB/SD 分区挂载到 /opt
-MOUNT_POINT="/opt"
-
-do_mount() {
-    local dev
-    mkdir -p "$MOUNT_POINT"
-    # /opt 已被占用则不重复挂
-    grep -qs " ${MOUNT_POINT} " /proc/mounts && return 0
-    for dev in /dev/sd[a-z][0-9]* /dev/mmcblk[0-9]p[0-9]*; do
-        [ -b "$dev" ] || continue
-        grep -qs "^${dev} " /proc/mounts && continue
-        logger -t mount-opt "mounting ${dev} -> ${MOUNT_POINT}"
-        mount -o rw,noatime "$dev" "$MOUNT_POINT" && return 0
-    done
-    return 1
-}
-
-do_umount() {
-    local dev="${1}"
-    grep -qs "^${dev} ${MOUNT_POINT} " /proc/mounts && umount "$MOUNT_POINT"
-}
-
-case "$1" in
-    mount)  do_mount ;;
-    umount) do_umount "$2" ;;
-    *)      echo "usage: $0 mount|umount [dev]" ;;
-esac
-EOF
-  chmod +x files/usr/bin/mount-opt
-
-  # ---- 2) hotplug: 开机冷插拔 + 运行期热插拔 ----
-  cat > files/etc/hotplug.d/block/40-mount-opt <<'EOF'
-case "$ACTION" in
-    add)
-        case "$DEVNAME" in
-            sd[a-z][0-9]*|mmcblk[0-9]p[0-9]*)
-                # 后台执行避免阻塞 hotplug 队列; 等 1s 让设备节点就绪
-                ( sleep 1; /usr/bin/mount-opt mount ) &
-                ;;
-        esac
-        ;;
-    remove)
-        case "$DEVNAME" in
-            sd[a-z][0-9]*|mmcblk[0-9]p[0-9]*)
-                /usr/bin/mount-opt umount "/dev/$DEVNAME"
-                ;;
-        esac
-        ;;
-esac
-EOF
-
-  # ---- 3) 首次开机: 禁用 blockd, 并提前完成挂载 ----
-  cat > files/etc/uci-defaults/99-mount-opt <<'EOF'
-# blockd 会把 U 盘自动挂到 /mnt/sda1, 与 /opt 冲突, 禁用之
-[ -x /etc/init.d/blockd ] && /etc/init.d/blockd disable
-mkdir -p /opt
-# S10 时 kmodloader 已加载 usb-storage, 稍等设备枚举后挂载
-(
-    n=0
-    while [ "$n" -lt 10 ] && ! /usr/bin/mount-opt mount; do
-        sleep 1
-        n=$((n+1))
-    done
-) &
-exit 0
-EOF
-  chmod +x files/etc/uci-defaults/99-mount-opt
-  echo "✅ [7.7] USB auto-mount overlay generated (mount-opt / hotplug / uci-defaults)"
-fi
-
-# ================================================================
-# [10] 默认 LAN IP / hostname / 时区（移植自 build-mf-NoOC 步骤 10）
-# ponwrt(ImmortalWrt master) 的 config_generate 是
-# `set system.@system[-1].xxx='...'` 格式，不是 uci 的 `option xxx` 格式，
-# 旧版 sed 匹配不到（无声失效）。这里改用 python 精确替换，
-# 匹配失败直接报错（fail fast），@system[[-0-9]+] 兼容新旧写法。
-# ================================================================
+# 1. 默认 LAN IP (192.168.10.1) / 主机名 / 中国时区
 CFG="package/base-files/files/bin/config_generate"
 if [ -f "$CFG" ]; then
   LAN_IP="$LAN_IP" LAN_HOSTNAME="$LAN_HOSTNAME" python3 - "$CFG" <<'PY'
 import os, re, sys
 p = sys.argv[1]
 s = open(p, encoding="utf-8").read()
-lan_ip = os.environ.get("LAN_IP", "192.168.2.1")
-hostname = os.environ.get("LAN_HOSTNAME", "PonWrt")
-
-def must_replace(pattern, repl, label):
-    global s
-    s2, n = re.subn(pattern, repl, s, count=1)
+for pattern, repl, label in [
+    (r'lan\) ipad=\$\{ipaddr:-"192\.168\.1\.1"\} ;;',
+     'lan) ipad=${ipaddr:-"' + os.environ["LAN_IP"] + '"} ;;', "lan ip"),
+    (r"(set system\.@system\[-?\d+\]\.hostname=)'[^']*'",
+     r"\g<1>'" + os.environ["LAN_HOSTNAME"] + "'", "hostname"),
+    (r"(set system\.@system\[-?\d+\]\.timezone=)'[^']*'",
+     r"\g<1>'CST-8'", "timezone"),
+    (r"(set system\.@system\[-?\d+\]\.zonename=)'[^']*'",
+     r"\g<1>'Asia/Shanghai'", "zonename"),
+]:
+    s, n = re.subn(pattern, repl, s, count=1)
     if n != 1:
         raise SystemExit(f"ERROR: config_generate patch failed: {label}")
-    s = s2
-
-must_replace(
-    r'lan\) ipad=\$\{ipaddr:-"192\.168\.1\.1"\} ;;',
-    'lan) ipad=${ipaddr:-"' + lan_ip + '"} ;;',
-    "lan ip",
-)
-must_replace(
-    r"(set system\.@system\[-?\d+\]\.hostname=)'[^']*'",
-    "\\g<1>'" + hostname + "'",
-    "hostname",
-)
-must_replace(
-    r"(set system\.@system\[-?\d+\]\.timezone=)'[^']*'",
-    "\\g<1>'CST-8'",
-    "timezone",
-)
-must_replace(
-    r"(set system\.@system\[-?\d+\]\.zonename=)'[^']*'",
-    "\\g<1>'Asia/Shanghai'",
-    "zonename",
-)
 open(p, "w", encoding="utf-8").write(s)
-print("config_generate patched OK: LAN=" + lan_ip
-      + " hostname=" + hostname + " TZ=Asia/Shanghai (CST-8)")
 PY
-  # 回显确认（python 已保证替换必然成功；|| true 防 set -e 误杀 grep）
-  echo "--- patch result ---"
-  grep -n "$LAN_IP" "$CFG" || true
-  grep -n "$LAN_HOSTNAME" "$CFG" || true
-  grep -n "CST-8" "$CFG" || true
-else
-  echo "::warning::未找到 $CFG，跳过默认 LAN/主机名/时区修改"
 fi
 
-# ================================================================
-# [10.5] uci-defaults 强制中国时区（移植自 build-mf-NoOC 步骤 10.5）
-# 保留旧配置升级/恢复出厂后也强制刷回中国时区。
-# ================================================================
-mkdir -p files/etc/uci-defaults
+# 2. 强制中国时区兜底
+mkdir -p files/etc/uci-defaults files/etc/sysctl.d
 cat > files/etc/uci-defaults/99-timezone-cn <<'EOF'
 #!/bin/sh
-# Force China timezone (UTC+8) on every flash / keep-settings upgrade
 [ -s /etc/config/system ] || exit 0
 uci -q set system.@system[0].zonename='Asia/Shanghai'
 uci -q set system.@system[0].timezone='CST-8'
@@ -179,150 +42,41 @@ uci -q commit system
 exit 0
 EOF
 chmod +x files/etc/uci-defaults/99-timezone-cn
-echo "✅ [10.5] uci-defaults 99-timezone-cn 已写入"
 
-# ================================================================
-# zoneinfo-asia —— 亚洲时区数据库（LuCI 时区显示/切换需要）
-# ================================================================
-if [ -f .config ]; then
-  sed -i '/^CONFIG_PACKAGE_zoneinfo-asia=/d; /^# CONFIG_PACKAGE_zoneinfo-asia is not set/d' .config
-  # 亚洲时区数据库（中国时区需要）。注意：不要把注释写在 =y 同一行，
-  # kconfig 解析 .config 时行内注释有被当成值一部分的风险。
-  echo "CONFIG_PACKAGE_zoneinfo-asia=y" >> .config
-  echo "✅ zoneinfo-asia 已加入 .config"
-fi
+# 3. 1G 内存专属 sysctl 调优（优先级 99，覆盖仓库内原有的 512M 限制）
+cat > files/etc/sysctl.d/99-zn504-1g-ram.conf <<'EOF'
+net.netfilter.nf_conntrack_max=65536
+net.core.rmem_max=16777216
+net.core.wmem_max=16777216
+net.ipv4.tcp_rmem=4096 87380 16777216
+net.ipv4.tcp_wmem=4096 65536 16777216
+vm.min_free_kbytes=32768
+EOF
 
-# ================================================================
-# 固件版本后缀（LuCI 概览页显示 · 作者 · 构建时间）
-# ================================================================
-[ -z "$FW_BUILD_TIME" ] && FW_BUILD_TIME="$(TZ="${TZ:-Asia/Shanghai}" date '+%Y-%m-%d %H:%M')"
+# 4. 固件版本后缀
 VER_CODE="$(sed -n 's/^CONFIG_VERSION_CODE="\(.*\)"$/\1/p' .config 2>/dev/null || true)"
-if [ -n "$VER_CODE" ]; then
-  DESC_BODY='%D %V %C'
-else
-  DESC_BODY='%D %V'
-fi
-[ -z "$FW_DESC_SUFFIX" ] && FW_DESC_SUFFIX="· ${FW_AUTHOR} · ${FW_BUILD_TIME}"
+DESC_BODY="$( [ -n "$VER_CODE" ] && echo '%D %V %C' || echo '%D %V' )"
+export FW_DESC_LINE="DISTRIB_DESCRIPTION='${DESC_BODY} ${FW_DESC_SUFFIX}'"
+export OSREL_LINE="OPENWRT_RELEASE=\"${DESC_BODY} ${FW_DESC_SUFFIX}\""
+[ -f package/base-files/files/etc/openwrt_release ] && perl -i -pe 's/^DISTRIB_DESCRIPTION=.*/$ENV{FW_DESC_LINE}/' package/base-files/files/etc/openwrt_release
+[ -f package/base-files/files/usr/lib/os-release ] && perl -i -pe 's/^OPENWRT_RELEASE=.*/$ENV{OSREL_LINE}/' package/base-files/files/usr/lib/os-release
 
-RELEASE_TPL="package/base-files/files/etc/openwrt_release"
-OSREL_TPL="package/base-files/files/usr/lib/os-release"
-# 用 perl + 环境变量传替换文本：作者名/后缀里带 / | # & 都不会搞坏语法
-FW_DESC_LINE="DISTRIB_DESCRIPTION='${DESC_BODY} ${FW_DESC_SUFFIX}'"
-OSREL_LINE="OPENWRT_RELEASE=\"${DESC_BODY} ${FW_DESC_SUFFIX}\""
-export FW_DESC_LINE OSREL_LINE
-
-if [ -f "$RELEASE_TPL" ]; then
-  perl -i -pe 's/^DISTRIB_DESCRIPTION=.*/$ENV{FW_DESC_LINE}/' "$RELEASE_TPL"
-  echo "✅ 固件版本模板 -> $FW_DESC_LINE"
-else
-  echo "::warning::未找到 $RELEASE_TPL，固件版本不会带构建信息"
-fi
-
-if [ -f "$OSREL_TPL" ]; then
-  perl -i -pe 's/^OPENWRT_RELEASE=.*/$ENV{OSREL_LINE}/' "$OSREL_TPL"
-  echo "✅ os-release 同步 -> $OSREL_LINE"
-fi
-
-# ================================================================
-# 自定义包开关 —— defconfig 前最后一手
-# （第三方包需 diy-part1.sh 先拉源，否则 defconfig 会静默剔除）
-# ================================================================
+# 5. 精简必备工具包（honk 依赖的 eBPF/nft-queue/geoip 已由 workflow 步骤 8.6 自动注入）
 if [ -f .config ]; then
   cat >> .config <<'EOF'
-
-# ==== build-mf-NoOC 12. Custom configuration (diy-part2 port) ====
-# --- 附加应用 ---
-#CONFIG_PACKAGE_udpxy=y
-CONFIG_PACKAGE_rtp2httpd=y
-CONFIG_PACKAGE_luci-app-rtp2httpd=y
-CONFIG_PACKAGE_luci-i18n-rtp2httpd-zh-cn=y
-CONFIG_PACKAGE_acme-acmesh-dnsapi=y
-CONFIG_PACKAGE_luci-app-acme=y
-CONFIG_PACKAGE_luci-ssl-openssl=y
-CONFIG_PACKAGE_luci-app-ddns-go=y
-CONFIG_PACKAGE_luci-app-uhttpd=y
-CONFIG_PACKAGE_msmtp=y
-CONFIG_PACKAGE_msmtp-mta=y
-CONFIG_PACKAGE_mutt=y
-CONFIG_PACKAGE_vim-fuller=y
-CONFIG_PACKAGE_kmod-dummy=y
-CONFIG_PACKAGE_yq=y
-#CONFIG_PACKAGE_luci-app-ttyd=y
-#CONFIG_PACKAGE_luci-app-dae=y
-#CONFIG_PACKAGE_luci-app-honk=y
-#CONFIG_PACKAGE_luci-app-openclash=y # ==>在workflow step 8里面处理
-CONFIG_PACKAGE_luci-compat=y #for openclash
-# --- 基础工具 ---
+CONFIG_PACKAGE_zoneinfo-asia=y
 CONFIG_PACKAGE_curl=y
-CONFIG_PACKAGE_bash=y
 CONFIG_PACKAGE_htop=y
-# 让 usb-power(regulator-output) 节点有驱动认领，防止 usb-5v 被
-# regulator late-cleanup 关闭（U 盘开机 ~34s 断电问题，等价 10.6 的防护）
-CONFIG_PACKAGE_kmod-regulator-userspace-consumer=y
-# EIP93 硬件加速（配合 10.7 内核补丁再开更好）
-#CONFIG_PACKAGE_kmod-crypto-hw-eip93=y
-#CONFIG_PACKAGE_kmod-cryptodev=y
-CONFIG_PACKAGE_kmod-sched-bpf=y
 CONFIG_PACKAGE_kmod-sched-cake=y
-CONFIG_PACKAGE_kmod-xdp-sockets-diag=y
-CONFIG_PACKAGE_libopenssl-devcrypto=y
-CONFIG_PACKAGE_bpftool=y
-CONFIG_PACKAGE_kmod-veth=y
-
-# --- 关闭默认包的模板 ---
-# 普通包：# CONFIG_PACKAGE_xxx is not set
-# CONFIG_PACKAGE_luci-theme-bootstrap is not set
-# DEFAULT_PACKAGES 里的包要三前缀一起关；NPU 包禁止写这里（步骤 9 会 exit 1）
-# CONFIG_PACKAGE_xxx is not set
-# CONFIG_DEFAULT_xxx is not set
-# CONFIG_MODULE_DEFAULT_xxx is not set
-# add 2026/10/15 to remove i2c tools
-# CONFIG_MODULE_DEFAULT_i2c-tools is not set
-# CONFIG_PACKAGE_libi2c is not set
-# CONFIG_PACKAGE_i2c-tools is not set
+CONFIG_PACKAGE_kmod-dummy=y
+# 如需在光猫跑 IPTV 组播转单播，取消下面三行注释：
+# CONFIG_PACKAGE_rtp2httpd=y
+# CONFIG_PACKAGE_luci-app-rtp2httpd=y
+# CONFIG_PACKAGE_luci-i18n-rtp2httpd-zh-cn=y
 EOF
 fi
 
-# Change 默认Luci的主题为Argon
+# 6. 默认主题设为 Argon（如仓库未启用 Argon，删掉下面这行即可保留默认 Bootstrap）
 sed -i 's/+luci-theme-bootstrap/+luci-theme-argon/g; s/default Bootstrap theme/Argon theme/g' feeds/luci/collections/luci-light/Makefile
 
-# Remove LuCI menus: System > Plugins, Network > Diagnostics
-python3 - <<'PY' || exit 1
-import json
-menus = {
-    'feeds/luci/modules/luci-mod-system/root/usr/share/luci/menu.d/luci-mod-system.json': 'admin/system/plugins',
-    'feeds/luci/modules/luci-mod-network/root/usr/share/luci/menu.d/luci-mod-network.json': 'admin/network/diagnostics',
-}
-for path, node in menus.items():
-    with open(path) as f:
-        data = json.load(f)
-    data.pop(node)
-    with open(path, 'w') as f:
-        json.dump(data, f, indent='\t')
-PY
-rm -f feeds/luci/modules/luci-mod-system/htdocs/luci-static/resources/view/system/plugins.js
-rm -f feeds/luci/modules/luci-mod-network/htdocs/luci-static/resources/view/network/diagnostics.js
-
-## Clean Go build cache and mod cache to resolve ddns-go compilation errors
-#echo "=== Starting Go Environment and Cache Cleanup ==="
-
-## 1. Clear any conflicting local Go environment caches
-#go clean -modcache
-#go clean -cache
-
-## 2. Force reset Go Proxy to a stable mirror to avoid network download corruption
-#export GOPROXY=https://goproxy.io,direct
-
-## 3. Navigate to the ddns-go source directory (if downloaded via feeds) and force tidy
-#if [ -d "feeds/packages/net/ddns-go" ]; then
-#    echo "Tidying up ddns-go package dependencies..."
-#    cd feeds/packages/net/ddns-go
-#    # Force Git to reset any local uncommitted patch corruption if present
-#    [ -d ".git" ] && git reset --hard HEAD
-#    cd -
-#fi
-
-#echo "=== Go Environment and Cache Cleanup Complete ==="
-
-
-echo "🎉 diy-part2.sh 执行完毕 (author=$FW_AUTHOR)"
+echo "✅ diy-part2.sh 精简执行完毕 (LAN=${LAN_IP})"

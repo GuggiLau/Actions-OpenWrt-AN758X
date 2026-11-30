@@ -1326,7 +1326,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # 机型白名单（空格分隔，按需增删；新增机型记得加进来）
-          KEEP_PROFILES: 'nokia_xg-040g-mf-ubi nokia_xg-040g-md-ubi'
+          KEEP_PROFILES: 'nokia_xg-040g-mf-ubi nokia_xg-040g-md-ubi znxt_zn504xg-d'
         run: |
           # 1) 组装保留清单：白名单机型 × 5 变体
           KEEP="toolchain-cache"
